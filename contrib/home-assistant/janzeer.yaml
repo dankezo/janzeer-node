@@ -1,0 +1,159 @@
+# Janzeer node - Home Assistant package
+#
+# RESTful sensors for a Janzeer node: sync status, block heights, peer count,
+# node version and update availability, plus a "node healthy" template binary
+# sensor and two example automations. No custom component is needed; everything
+# here uses integrations that ship with Home Assistant.
+#
+# Setup (see README.md in this folder for the long version):
+#   1. Enable packages in configuration.yaml:
+#          homeassistant:
+#            packages: !include_dir_named packages
+#   2. Copy this file into your packages folder.
+#   3. Set your node address below (input_text.janzeer_node_url) - it is the
+#      only place the address appears. You can also change it later from the
+#      Home Assistant UI under Settings -> Devices & services -> Helpers.
+#   4. Restart Home Assistant.
+#
+# The sensors poll the node's own API:
+#   GET /api/v1/info/sync     -> payload.syncStatus, tipHeight, targetHeight, peers
+#   GET /api/v1/info/version  -> payload.version
+#   GET /api/v1/info/update   -> payload.updateAvailable, latestVersion
+
+# ---------------------------------------------------------------------------
+# The node address: ONE place. Default is a node on this machine (port 7019).
+# ---------------------------------------------------------------------------
+input_text:
+  janzeer_node_url:
+    name: Janzeer node URL
+    initial: "http://localhost:7019"
+    icon: mdi:server-network
+
+# ---------------------------------------------------------------------------
+# REST sensors
+# ---------------------------------------------------------------------------
+rest:
+  # --- Sync status ---------------------------------------------------------
+  - resource_template: "{{ states('input_text.janzeer_node_url') }}/api/v1/info/sync"
+    scan_interval: 30
+    sensor:
+      - name: "Janzeer sync status"
+        unique_id: janzeer_sync_status
+        value_template: "{{ value_json.payload.syncStatus }}"
+        icon: mdi:sync
+      - name: "Janzeer tip height"
+        unique_id: janzeer_tip_height
+        value_template: "{{ value_json.payload.tipHeight }}"
+        unit_of_measurement: "blocks"
+        state_class: measurement
+        icon: mdi:cube-outline
+      - name: "Janzeer target height"
+        unique_id: janzeer_target_height
+        value_template: "{{ value_json.payload.targetHeight }}"
+        unit_of_measurement: "blocks"
+        state_class: measurement
+        icon: mdi:flag-checkered
+      - name: "Janzeer peers"
+        unique_id: janzeer_peers
+        value_template: "{{ value_json.payload.peers }}"
+        unit_of_measurement: "peers"
+        state_class: measurement
+        icon: mdi:lan-connect
+
+  # --- Version ---------------------------------------------------------------
+  - resource_template: "{{ states('input_text.janzeer_node_url') }}/api/v1/info/version"
+    scan_interval: 600
+    sensor:
+      - name: "Janzeer node version"
+        unique_id: janzeer_node_version
+        value_template: "{{ value_json.payload.version }}"
+        icon: mdi:tag-outline
+
+  # --- Update availability ---------------------------------------------------
+  - resource_template: "{{ states('input_text.janzeer_node_url') }}/api/v1/info/update"
+    scan_interval: 3600
+    sensor:
+      - name: "Janzeer latest version"
+        unique_id: janzeer_latest_version
+        value_template: "{{ value_json.payload.latestVersion }}"
+        icon: mdi:tag-arrow-up-outline
+    binary_sensor:
+      - name: "Janzeer update available"
+        unique_id: janzeer_update_available
+        device_class: update
+        value_template: "{{ value_json.payload.updateAvailable }}"
+
+# ---------------------------------------------------------------------------
+# Derived sensors
+# ---------------------------------------------------------------------------
+template:
+  - sensor:
+      - name: "Janzeer sync progress"
+        unique_id: janzeer_sync_progress
+        unit_of_measurement: "%"
+        state_class: measurement
+        icon: mdi:progress-check
+        availability: >
+          {{ states('sensor.janzeer_tip_height') not in ['unknown', 'unavailable']
+             and states('sensor.janzeer_target_height') not in ['unknown', 'unavailable'] }}
+        state: >
+          {% set tip = states('sensor.janzeer_tip_height') | int(0) %}
+          {% set target = states('sensor.janzeer_target_height') | int(0) %}
+          {{ (100 * tip / target) | round(1) if target > 0 else 0 }}
+
+  - binary_sensor:
+      # "Node healthy": fully synchronized, connected to at least one peer,
+      # and the chain tip moved within the last 3 minutes. The tip height
+      # sensor's last_changed timestamp is what tells us the tip moved: it
+      # updates every time the height does.
+      - name: "Janzeer node healthy"
+        unique_id: janzeer_node_healthy
+        device_class: connectivity
+        availability: >
+          {{ states('sensor.janzeer_sync_status') not in ['unknown', 'unavailable']
+             and states('sensor.janzeer_tip_height') not in ['unknown', 'unavailable'] }}
+        state: >
+          {{ states('sensor.janzeer_sync_status') == 'SYNCHRONIZED'
+             and states('sensor.janzeer_peers') | int(0) > 0
+             and (now() - states.sensor.janzeer_tip_height.last_changed).total_seconds() < 180 }}
+
+# ---------------------------------------------------------------------------
+# Example automations
+#
+# Both examples use the generic notify.notify service. Point them at your own
+# notification service instead if you prefer, for example
+# notify.mobile_app_<your_phone>.
+# ---------------------------------------------------------------------------
+automation:
+  - alias: "Janzeer: node unhealthy for 5 minutes"
+    description: "Notify when the Janzeer node has been unhealthy for 5 minutes."
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.janzeer_node_healthy
+        to: "off"
+        for: "00:05:00"
+    actions:
+      - action: notify.notify
+        data:
+          title: "Janzeer node unhealthy"
+          message: >
+            The Janzeer node has been unhealthy for 5 minutes
+            (sync: {{ states('sensor.janzeer_sync_status') }},
+            peers: {{ states('sensor.janzeer_peers') }},
+            tip: {{ states('sensor.janzeer_tip_height') }}).
+    mode: single
+
+  - alias: "Janzeer: node update available"
+    description: "Notify when a new Janzeer node version is available."
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.janzeer_update_available
+        to: "on"
+    actions:
+      - action: notify.notify
+        data:
+          title: "Janzeer node update available"
+          message: >
+            Janzeer node {{ states('sensor.janzeer_latest_version') }} is available
+            (running: {{ states('sensor.janzeer_node_version') }}).
+    mode: single
